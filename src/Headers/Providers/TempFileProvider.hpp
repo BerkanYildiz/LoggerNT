@@ -77,13 +77,13 @@ public:
 			return;
 
 		// 
-		// Writing to files requires being in PASSIVE_LEVEL.
+		// Writing to files requires PASSIVE_LEVEL. The logger queues messages
+		// logged at raised IRQL for its worker thread; this provider must never
+		// lower IRQL itself, because the caller may hold spin locks.
 		// 
 
-		auto const OldIrql = KeGetCurrentIrql();
-
-		if (OldIrql > PASSIVE_LEVEL)
-			KeLowerIrql(PASSIVE_LEVEL);
+		if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+			return;
 
 		// 
 		// Select the correct prefix for this log level.
@@ -196,13 +196,6 @@ public:
 
 		if (WereSpecialApcsDisabled)
 			KeEnterGuardedRegion();
-
-		// 
-		// Revert the IRQL back to its original level.
-		// 
-
-		if (OldIrql > PASSIVE_LEVEL)
-			KfRaiseIrql(OldIrql);
 	}
 
 public:

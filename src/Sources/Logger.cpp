@@ -2,6 +2,95 @@
 using namespace LoggerNT;
 
 /// <summary>
+/// A message logged at raised IRQL, queued for the worker thread.
+/// </summary>
+struct LOG_PENDING_MESSAGE
+{
+	LIST_ENTRY ListEntry;
+	ELogLevel Level;
+	SIZE_T MessageSize;
+	WCHAR Message[ANYSIZE_ARRAY];
+};
+
+/// <summary>
+/// Delivers a formatted message to every provider. Must be called at PASSIVE_LEVEL.
+/// </summary>
+/// <param name="InLogLevel">The severity.</param>
+/// <param name="InMessage">The message.</param>
+static VOID DeliverMessage(ELogLevel InLogLevel, CONST WCHAR* InMessage)
+{
+	// 
+	// Providers such as the file provider perform blocking I/O, so they are
+	// serialized with a mutex at PASSIVE_LEVEL instead of a spin lock.
+	// 
+
+	KeWaitForSingleObject(&ProviderMutex, Executive, KernelMode, FALSE, nullptr);
+
+	ILogProvider* LocalProviders[16] = { };
+	LONG ProviderCount = 0;
+
+	KIRQL OldIrql;
+	KeAcquireSpinLock(&ProvidersLock, &OldIrql);
+
+	ProviderCount = min(NumberOfProviders, 16);
+
+	for (LONG ProviderIdx = 0; ProviderIdx < ProviderCount; ++ProviderIdx)
+		LocalProviders[ProviderIdx] = Providers[ProviderIdx];
+
+	KeReleaseSpinLock(&ProvidersLock, OldIrql);
+
+	for (LONG ProviderIdx = 0; ProviderIdx < ProviderCount; ++ProviderIdx)
+	{
+		if (LocalProviders[ProviderIdx] != nullptr)
+			LocalProviders[ProviderIdx]->Log(InLogLevel, InMessage);
+	}
+
+	KeReleaseMutex(&ProviderMutex, FALSE);
+}
+
+/// <summary>
+/// Drains every queued message at PASSIVE_LEVEL.
+/// </summary>
+static VOID FlushPendingMessages()
+{
+	for (;;)
+	{
+		KIRQL OldIrql;
+		KeAcquireSpinLock(&PendingLogLock, &OldIrql);
+
+		PLIST_ENTRY Entry = nullptr;
+
+		if (!IsListEmpty(&PendingLogList))
+			Entry = RemoveHeadList(&PendingLogList);
+
+		KeReleaseSpinLock(&PendingLogLock, OldIrql);
+
+		if (Entry == nullptr)
+			break;
+
+		auto* Message = CONTAINING_RECORD(Entry, LOG_PENDING_MESSAGE, ListEntry);
+		DeliverMessage(Message->Level, &Message->Message[0]);
+		ExFreePoolWithTag(Message, LOGGER_NT_POOL_TAG);
+	}
+}
+
+/// <summary>
+/// The worker thread that delivers messages logged at raised IRQL.
+/// </summary>
+/// <param name="InContext">Unused.</param>
+static VOID LogWorkerThread(PVOID InContext)
+{
+	UNREFERENCED_PARAMETER(InContext);
+
+	for (;;)
+	{
+		KeWaitForSingleObject(&PendingLogEvent, Executive, KernelMode, FALSE, nullptr);
+		KeClearEvent(&PendingLogEvent);
+		FlushPendingMessages();
+	}
+}
+
+/// <summary>
 /// Initializes the LoggerNT library.
 /// </summary>
 /// <param name="InConfig">The configuration.</param>
@@ -10,7 +99,19 @@ NTSTATUS LogInitLibrary(CONST LoggerConfig& InConfig)
 	if (IsSetup == FALSE)
 	{
 		KeInitializeSpinLock(&ProvidersLock);
-		KeInitializeSpinLock(&LogProcessingLock);
+		KeInitializeSpinLock(&PendingLogLock);
+		InitializeListHead(&PendingLogList);
+		KeInitializeEvent(&PendingLogEvent, NotificationEvent, FALSE);
+		KeInitializeMutex(&ProviderMutex, 0);
+
+		HANDLE WorkerThreadHandle = nullptr;
+
+		if (NT_SUCCESS(PsCreateSystemThread(&WorkerThreadHandle, THREAD_ALL_ACCESS, nullptr, nullptr, nullptr, &LogWorkerThread, nullptr)))
+		{
+			ZwClose(WorkerThreadHandle);
+			PendingLogWorkerRunning = TRUE;
+		}
+
 		IsSetup = TRUE;
 	}
 
@@ -30,78 +131,102 @@ void Logv(ELogLevel InLogLevel, CONST WCHAR* InFormat, va_list InArguments)
 	// Check whether this log should be processed or not.
 	// 
 
-	if (InLogLevel < Config.MinimumLevel)
+	if (IsSetup == FALSE || InLogLevel < Config.MinimumLevel)
 		return;
-	
+
 	// 
-	// Calculate the number of bytes required for the formatting.
+	// Calculate the number of characters required for the formatting.
 	// 
 
-	auto const NumberOfCharactersRequired = _vsnwprintf(nullptr, 0, InFormat, InArguments);
+	va_list LengthArguments = InArguments;
+
+	auto const NumberOfCharactersRequired = _vsnwprintf(nullptr, 0, InFormat, LengthArguments);
 
 	if (NumberOfCharactersRequired <= 0)
 		return;
 
-	// 
-	// Lock the logger, and check if we already have allocated enough memory for the formatting.
-	// 
-	
-	KIRQL OldIrql;
-	KeAcquireSpinLock(&LogProcessingLock, &OldIrql);
+	SIZE_T const MessageCharacters = (SIZE_T) NumberOfCharactersRequired + 1;
+	SIZE_T const MessageSize = (MessageCharacters + 1) * sizeof(WCHAR);
 
-	if (LogProcessingBuffer == nullptr ||
-		LogProcessBufferSize < (NumberOfCharactersRequired + 2) * sizeof(WCHAR))
+	// 
+	// At PASSIVE_LEVEL the message can be delivered synchronously. Above
+	// PASSIVE_LEVEL (IO completion routines and DPCs) the providers must not
+	// run, so the message is queued for the worker thread instead.
+	// 
+
+	if (KeGetCurrentIrql() == PASSIVE_LEVEL)
 	{
-		if (LogProcessingBuffer != nullptr)
-			ExFreePoolWithTag(LogProcessingBuffer, LOGGER_NT_POOL_TAG);
-		
-		LogProcessBufferSize = (NumberOfCharactersRequired + 2) * sizeof(WCHAR);
-		LogProcessingBuffer = (WCHAR*) ExAllocatePoolZero(NonPagedPoolNx, LogProcessBufferSize, LOGGER_NT_POOL_TAG);
+		WCHAR StackBuffer[1024] = { };
+		WCHAR* MessageBuffer = &StackBuffer[0];
+		BOOLEAN IsHeapAllocated = FALSE;
 
-		if (LogProcessingBuffer == nullptr)
+		if (MessageSize > sizeof(StackBuffer))
 		{
-			// 
-			// We don't have enough memory on the system.
-			// 
+			MessageBuffer = (WCHAR*) ExAllocatePoolZero(NonPagedPoolNx, MessageSize, LOGGER_NT_POOL_TAG);
 
-			LogProcessBufferSize = 0;
-			LogProcessingBuffer = nullptr;
-			KeReleaseSpinLock(&LogProcessingLock, OldIrql);
+			if (MessageBuffer == nullptr)
+				return;
+
+			IsHeapAllocated = TRUE;
+		}
+
+		va_list FormatArguments = InArguments;
+
+		if (vswprintf_s(MessageBuffer, MessageCharacters + 1, InFormat, FormatArguments) <= 0)
+		{
+			if (IsHeapAllocated)
+				ExFreePoolWithTag(MessageBuffer, LOGGER_NT_POOL_TAG);
+
 			return;
 		}
-	}
 
-	// 
-	// Format the message and the arguments.
-	// 
+		MessageBuffer[MessageCharacters - 1] = L'\n';
+		MessageBuffer[MessageCharacters] = L'\0';
 
-	if (vswprintf_s(LogProcessingBuffer, LogProcessBufferSize / sizeof(*InFormat), InFormat, InArguments) <= 0)
-	{
-		KeReleaseSpinLock(&LogProcessingLock, OldIrql);
+		DeliverMessage(InLogLevel, MessageBuffer);
+
+		if (IsHeapAllocated)
+			ExFreePoolWithTag(MessageBuffer, LOGGER_NT_POOL_TAG);
+
 		return;
 	}
 
-	// 
-	// Append a break-line at the end of the message.
-	// 
+	if (PendingLogWorkerRunning == FALSE)
+		return;
 
-	LogProcessingBuffer[NumberOfCharactersRequired] = L'\n';
-	LogProcessingBuffer[NumberOfCharactersRequired + 1] = L'\0';
-	
-	// 
-	// Log the message.
-	// 
-	
-	KeAcquireSpinLockAtDpcLevel(&ProvidersLock);
+	auto* Message = (LOG_PENDING_MESSAGE*) ExAllocatePoolZero(NonPagedPoolNx, FIELD_OFFSET(LOG_PENDING_MESSAGE, Message) + MessageSize, LOGGER_NT_POOL_TAG);
 
-	for (LONG ProviderIdx = 0; ProviderIdx < NumberOfProviders; ++ProviderIdx)
+	if (Message == nullptr)
+		return;
+
+	va_list FormatArguments = InArguments;
+
+	if (vswprintf_s(&Message->Message[0], MessageCharacters + 1, InFormat, FormatArguments) <= 0)
 	{
-		if (auto* Provider = Providers[ProviderIdx]; Provider != nullptr)
-			Provider->Log(InLogLevel, LogProcessingBuffer);
+		ExFreePoolWithTag(Message, LOGGER_NT_POOL_TAG);
+		return;
 	}
 
-	KeReleaseSpinLockFromDpcLevel(&ProvidersLock),
-	KeReleaseSpinLock(&LogProcessingLock, OldIrql);
+	Message->Message[MessageCharacters - 1] = L'\n';
+	Message->Message[MessageCharacters] = L'\0';
+	Message->Level = InLogLevel;
+	Message->MessageSize = MessageSize;
+
+	if (KeGetCurrentIrql() < DISPATCH_LEVEL)
+	{
+		KIRQL OldIrql;
+		KeAcquireSpinLock(&PendingLogLock, &OldIrql);
+		InsertTailList(&PendingLogList, &Message->ListEntry);
+		KeReleaseSpinLock(&PendingLogLock, OldIrql);
+	}
+	else
+	{
+		KeAcquireSpinLockAtDpcLevel(&PendingLogLock);
+		InsertTailList(&PendingLogList, &Message->ListEntry);
+		KeReleaseSpinLockFromDpcLevel(&PendingLogLock);
+	}
+
+	KeSetEvent(&PendingLogEvent, IO_NO_INCREMENT, FALSE);
 }
 
 /// <summary>
