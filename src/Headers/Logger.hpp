@@ -34,19 +34,30 @@ namespace LoggerNT
 	inline LONG NumberOfProviders = 0;
 
 	/// <summary>
-	/// The synchronization spin lock for log processing.
+	/// Serializes provider delivery so a blocking provider (such as file I/O)
+	/// runs at PASSIVE_LEVEL outside every spin lock.
 	/// </summary>
-	inline KSPIN_LOCK LogProcessingLock = { };
+	inline KMUTEX ProviderMutex = { };
 
 	/// <summary>
-	/// The buffer used to store the formatted output.
+	/// Protects the queue of messages logged at raised IRQL.
 	/// </summary>
-	inline WCHAR* LogProcessingBuffer = nullptr;
+	inline KSPIN_LOCK PendingLogLock = { };
 
 	/// <summary>
-	/// The size of the buffer used to store the formatted output.
+	/// Messages logged at raised IRQL, waiting for the worker thread.
 	/// </summary>
-	inline SIZE_T LogProcessBufferSize = 0;
+	inline LIST_ENTRY PendingLogList = { };
+
+	/// <summary>
+	/// Signals the worker thread that a queued message is available.
+	/// </summary>
+	inline KEVENT PendingLogEvent = { };
+
+	/// <summary>
+	/// Whether the worker thread that drains the pending queue is running.
+	/// </summary>
+	inline BOOLEAN PendingLogWorkerRunning = FALSE;
 }
 
 /// <summary>
